@@ -3,7 +3,7 @@ import { Effect } from 'effect';
 import { describe, expect, it } from 'vitest';
 
 import { makeD1 } from '../infrastructure/d1';
-import { runSearchIndexer } from './indexer';
+import { handleSearchIndexCron, runSearchIndexer } from './indexer';
 import { toFtsQuery } from './query';
 
 const d1 = makeD1(env.DB);
@@ -11,7 +11,12 @@ const now = 1_970_000_000_000;
 const FEED = 7_810_001;
 const bytes = (value: number) => new Uint8Array(32).fill(value % 251 || 1);
 
-const insertEntry = async (id: number, title: string, html: string) => {
+const insertEntry = async (
+    id: number,
+    title: string,
+    html: string,
+    publishedAt: number = now,
+) => {
     await Effect.runPromise(
         d1.batch([
             {
@@ -19,7 +24,7 @@ const insertEntry = async (id: number, title: string, html: string) => {
                     id, feed_id, deduplication_key, title, url, author,
                     published_at, content_status, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, NULL, 'Ana', ?, 'stored', ?, ?)`,
-                bindings: [id, FEED, bytes(id), title, now, now, now],
+                bindings: [id, FEED, bytes(id), title, publishedAt, now, now],
             },
             {
                 sql: `INSERT INTO entry_contents (
@@ -96,5 +101,63 @@ describe('search indexer with Workerd D1', () => {
             .run();
         expect(await run()).toMatchObject({ indexed: 0 });
         expect(await matches('reykjavik')).toEqual([]);
+    });
+
+    it('truncates bodies to 10k chars: words past the cut are not searchable', async () => {
+        const longHtml = `<p>nearword ${'filler '.repeat(2_000)} farword</p>`;
+        await insertEntry(7_830_001, 'Long article', longHtml);
+        expect(await run()).toMatchObject({ indexed: 1 });
+        expect(await matches('nearword')).toEqual([7_830_001]);
+        expect(await matches('farword')).toEqual([]);
+    });
+
+    it('stamps entries older than 90 days as indexed without inserting them', async () => {
+        // 2023-11-14, well over 90 days before the real Date.now().
+        await insertEntry(
+            7_830_002,
+            'Ancient history',
+            '<p>oldword</p>',
+            1_700_000_000_000,
+        );
+        const result = await run();
+        expect(result).toMatchObject({ indexed: 0, skippedOld: 1 });
+        expect(await matches('oldword')).toEqual([]);
+    });
+
+    it('handleSearchIndexCron honours the switch and the :00/:30 gate', async () => {
+        await insertEntry(7_830_003, 'Gated article', '<p>gateword</p>');
+        const atMidnight = Date.UTC(2026, 11, 4, 0, 0, 0);
+        const atTenPast = Date.UTC(2026, 11, 4, 0, 10, 0);
+        const atHalfPast = Date.UTC(2026, 11, 4, 0, 30, 0);
+
+        // Disabled: no D1 indexing happens.
+        expect(
+            await handleSearchIndexCron(
+                { SEARCH_INDEXER_ENABLED: 'false' },
+                d1,
+                atMidnight,
+            ),
+        ).toMatchObject({ indexed: 0, skippedOld: 0 });
+        expect(await matches('gateword')).toEqual([]);
+
+        // Enabled but off-gate (:10): still nothing.
+        expect(
+            await handleSearchIndexCron(
+                { SEARCH_INDEXER_ENABLED: 'true' },
+                d1,
+                atTenPast,
+            ),
+        ).toMatchObject({ indexed: 0 });
+        expect(await matches('gateword')).toEqual([]);
+
+        // Enabled and on-gate (:30): the entry gets indexed.
+        expect(
+            await handleSearchIndexCron(
+                { SEARCH_INDEXER_ENABLED: 'true' },
+                d1,
+                atHalfPast,
+            ),
+        ).toMatchObject({ indexed: 1 });
+        expect(await matches('gateword')).toEqual([7_830_003]);
     });
 });

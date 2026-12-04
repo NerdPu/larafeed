@@ -33,6 +33,7 @@ D1 migrations are forward-only. Apply a corrective migration instead of editing 
 | Variable | Effect when disabled |
 | --- | --- |
 | `REFRESH_SCHEDULER_ENABLED` | Stops creation of scheduled refresh jobs. |
+| `SEARCH_INDEXER_ENABLED` | Stops the search indexer. Search results go stale; new articles are not searchable until re-enabled. Defaults to on: only the exact value `false` disables it. |
 | `REFRESH_DISPATCH_ENABLED` | Keeps commands in D1 but stops new Queue sends. |
 | `OPML_IMPORT_ENABLED` | Rejects new imports. Existing imports remain durable. |
 | `FAVICON_REFRESH_ENABLED` | Stops new favicon work and asset cleanup. |
@@ -155,7 +156,7 @@ After restore:
 
 ## Search index
 
-`entry_search` is an FTS5 table that the scheduled indexer fills from `entries` and `entry_contents`, 200 entries per cron run. An entry is pending when `entries.search_indexed_at` is NULL or older than `updated_at`. The cron result span `app.cron.result` with `app.subsystem=search` reports `app.search.indexed` and `app.search.backlog`.
+`entry_search` is an FTS5 table that the scheduled indexer fills from `entries` and `entry_contents`, 50 entries per indexer run, at :00 and :30 UTC; body truncated to 10,000 chars; entries published more than 90 days ago are stamped as indexed without being inserted. An entry is pending when `entries.search_indexed_at` is NULL or older than `updated_at`. The cron result span `app.cron.result` with `app.subsystem=search` reports `app.search.indexed`, `app.search.skipped_old`, and `app.search.backlog`.
 
 To rebuild the whole index, mark every entry pending; the cron catches up over the next runs:
 

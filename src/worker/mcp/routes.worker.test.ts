@@ -725,7 +725,11 @@ describe('MCP over OAuth with Workerd KV and D1', () => {
         ).toEqual([ENTRY]);
 
         // Both users' entries contain "welcome"; search sees only the owner's.
-        await Effect.runPromise(runSearchIndexer(d1));
+        // Pass the test's fake clock: the entries are published at `now`
+        // (Oct 2025), which is >90 days before the real Date.now(), so the
+        // 90-day skip in runSearchIndexer would otherwise stamp them as
+        // indexed without inserting them.
+        await Effect.runPromise(runSearchIndexer(d1, { now }));
         const found = await callTool(token, 'search_entries', {
             query: 'welcome',
         });

@@ -87,12 +87,19 @@ export default {
                     () => handleFaviconCron(env),
                 ),
             // Last: indexing is the least urgent work in the tick.
+            // It runs only at :00/:30 UTC (see search/indexer.ts) so the
+            // */10 cron still refreshes feeds every 10 minutes.
             async () => {
                 await traceOperation(
                     operationNames.searchCron,
                     'scheduled',
                     {},
-                    () => handleSearchIndexCron(makeD1(env.DB)),
+                    () =>
+                        handleSearchIndexCron(
+                            env,
+                            makeD1(env.DB),
+                            controller.scheduledTime,
+                        ),
                 );
             },
         ]);

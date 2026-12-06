@@ -27,6 +27,12 @@ import { recordCronResult } from '../observability';
  * 50 entries at a time, 10k chars max, and entries published more than
  * 90 days ago are stamped as indexed without being inserted, so the old
  * backlog cannot block the queue forever.
+ *
+ * Orphan cleanup (2026-12-06, D1 free read limit again: one DELETE that
+ * LEFT JOINed the whole FTS table cost ~70k rows read per hourly run to
+ * remove at most 100 rows, 2.09M rows in one day). It now sweeps a bounded
+ * rowid window per run with a stored watermark (see removeOrphanIndexRows),
+ * so a run reads O(window) rows and orphans are still eventually removed.
  */
 
 // 50 entries of truncated (10k chars) body is well inside one cron
@@ -35,7 +41,17 @@ const BATCH_SIZE = 50;
 // The index stores the first 10,000 characters of each article body.
 // Search still covers title + lead; matches past 10k chars are lost.
 const MAX_BODY_CHARS = 10_000;
-const MAX_ORPHANS_PER_RUN = 100;
+// Max FTS rows examined by one orphan cleanup run. The window bounds the
+// rows read per run; the watermark in `search_indexer_state` advances
+// through the table and wraps to the start, so a full sweep takes
+// ceil(entry_search rows / ORPHAN_SCAN_ROWS_PER_RUN) runs.
+const ORPHAN_SCAN_ROWS_PER_RUN = 2000;
+// Max FTS rows deleted by one orphan cleanup run. Bounds the rows written
+// per run; orphans past the cap stay for the next sweep.
+const MAX_ORPHANS_PER_RUN = 1000;
+// Key of the orphan sweep watermark in `search_indexer_state`: the last
+// FTS rowid examined, or 0 to start from the beginning of the table.
+const ORPHAN_WATERMARK_KEY = 'orphan_rowid';
 // D1 allows at most 100 bound parameters per statement.
 const INSERT_ROWS_PER_STATEMENT = 25; // 4 parameters per row
 const STAMP_ROWS_PER_STATEMENT = 50; // 2 parameters per row
@@ -127,9 +143,87 @@ export interface SearchIndexRun {
     readonly backlog: boolean;
 }
 
+/**
+ * Removes orphaned FTS rows inside one bounded rowid window.
+ *
+ * The window is the next `scanRows` FTS rowids past the stored watermark.
+ * The LIMIT bounds rows *examined*: a LIMIT on the orphan query itself
+ * would keep scanning the whole table until it found that many orphans,
+ * which is the read amplification this replaces. The watermark then
+ * advances past the window and wraps to 0 at the end of the table, so
+ * successive runs sweep the whole index and every orphan is eventually
+ * reached, even one created behind the watermark (for example an old entry
+ * indexed after the sweep passed its id).
+ *
+ * Returns the number of FTS rows deleted. The watermark is written after
+ * the delete, so a failed run re-examines the same window next time
+ * instead of skipping orphans.
+ */
+const removeOrphanIndexRows = (d1: D1, scanRows: number) =>
+    Effect.gen(function* () {
+        const watermark = yield* d1.first<{ value: number }>({
+            sql: 'SELECT value FROM search_indexer_state WHERE key = ?',
+            bindings: [ORPHAN_WATERMARK_KEY],
+        });
+        const start = watermark?.value ?? 0;
+
+        const candidates = yield* d1.all<{ rowid: number }>({
+            sql: `SELECT rowid FROM entry_search
+                  WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+            bindings: [start, scanRows],
+        });
+        const rows = candidates.results;
+        // Fewer rows than the window means the end of the table: the next
+        // run wraps to the start. An empty window means the watermark is
+        // already past the end; reset it the same way.
+        const nextWatermark =
+            rows.length < scanRows ? 0 : (rows[rows.length - 1]?.rowid ?? 0);
+        if (rows.length === 0) {
+            yield* d1.run({
+                sql: `INSERT INTO search_indexer_state (key, value)
+                      VALUES (?, ?)
+                      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+                bindings: [ORPHAN_WATERMARK_KEY, 0],
+            });
+            return 0;
+        }
+        const lastRowid = rows[rows.length - 1]?.rowid ?? start;
+
+        const orphans = yield* d1.all<{ rowid: number }>({
+            sql: `SELECT s.rowid AS rowid
+                  FROM entry_search s
+                  LEFT JOIN entries e ON e.id = s.rowid
+                  WHERE s.rowid > ? AND s.rowid <= ? AND e.id IS NULL`,
+            bindings: [start, lastRowid],
+        });
+        const orphanIds = orphans.results
+            .map((row) => row.rowid)
+            .slice(0, MAX_ORPHANS_PER_RUN);
+        if (orphanIds.length > 0) {
+            yield* d1.batch(
+                chunks(orphanIds, DELETE_IDS_PER_STATEMENT).map((chunk) => ({
+                    sql: `DELETE FROM entry_search WHERE rowid IN (${placeholders(chunk.length, '?')})`,
+                    bindings: chunk,
+                })),
+            );
+        }
+        yield* d1.run({
+            sql: `INSERT INTO search_indexer_state (key, value)
+                  VALUES (?, ?)
+                  ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+            bindings: [ORPHAN_WATERMARK_KEY, nextWatermark],
+        });
+        return orphanIds.length;
+    });
+
 export const runSearchIndexer = (
     d1: D1,
-    options: { readonly now?: number; readonly skipOrphans?: boolean } = {},
+    options: {
+        readonly now?: number;
+        readonly skipOrphans?: boolean;
+        /** Test hook: FTS rows examined per orphan run. */
+        readonly orphanScanRows?: number;
+    } = {},
 ) =>
     Effect.gen(function* () {
         const now = options.now ?? Date.now();
@@ -184,22 +278,16 @@ export const runSearchIndexer = (
             yield* d1.batch(indexStatements(rows));
         }
 
-        // Orphan cleanup scans the whole FTS table, so it is the
-        // caller's job to run it rarely (hourly, via handleSearchIndexCron).
+        // Orphan cleanup examines one bounded rowid window per run (see
+        // removeOrphanIndexRows), so it is cheap enough to run hourly.
         // runSearchIndexer itself still does it by default, so the
         // existing worker test (delete -> search row gone) keeps passing.
         let orphansRemoved = 0;
         if (!options.skipOrphans) {
-            const orphans = yield* d1.run({
-                sql: `DELETE FROM entry_search WHERE rowid IN (
-                        SELECT s.rowid FROM entry_search s
-                        LEFT JOIN entries e ON e.id = s.rowid
-                        WHERE e.id IS NULL
-                        LIMIT ?
-                      )`,
-                bindings: [MAX_ORPHANS_PER_RUN],
-            });
-            orphansRemoved = orphans.meta.changes ?? 0;
+            orphansRemoved = yield* removeOrphanIndexRows(
+                d1,
+                options.orphanScanRows ?? ORPHAN_SCAN_ROWS_PER_RUN,
+            );
         }
 
         return {

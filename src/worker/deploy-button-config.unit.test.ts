@@ -55,8 +55,11 @@ const secretTemplate = readFileSync(
 
 describe('Deploy-to-Cloudflare configuration', () => {
     it('keeps the portable endpoint separate from owner environments', () => {
+        // Fork note (2026-11-22, dffb954): this fork deploys the top-level
+        // config as production, so its name is 'larafeed', not the upstream
+        // template name 'larafeed-template'.
         expect(wrangler).toMatchObject({
-            name: 'larafeed-template',
+            name: 'larafeed',
             workers_dev: true,
             preview_urls: true,
         });
@@ -90,6 +93,11 @@ describe('Deploy-to-Cloudflare configuration', () => {
             {
                 name: 'COMPAT_RATE_LIMITER',
                 namespace_id: '2001',
+                simple: { limit: 300, period: 60 },
+            },
+            {
+                name: 'IMAGE_RATE_LIMITER',
+                namespace_id: '3001',
                 simple: { limit: 300, period: 60 },
             },
         ]);

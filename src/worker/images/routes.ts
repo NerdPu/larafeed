@@ -84,6 +84,12 @@ export const defaultImageRuntimeFactory: ImageRuntimeFactory = (env) => {
                     if (images === undefined) {
                         throw new Error('IMAGES binding is unavailable');
                     }
+                    const imageRateLimiter = env.IMAGE_RATE_LIMITER;
+                    if (imageRateLimiter === undefined) {
+                        throw new Error(
+                            'IMAGE_RATE_LIMITER binding is unavailable',
+                        );
+                    }
                     return {
                         auth,
                         repository: makeImageRepository(d1),
@@ -107,7 +113,7 @@ export const defaultImageRuntimeFactory: ImageRuntimeFactory = (env) => {
                             cacheOrigin: auth.config.origin,
                         }),
                         rateLimit: (key: string) =>
-                            env.AUTH_RATE_LIMITER.limit({ key }),
+                            imageRateLimiter.limit({ key }),
                     };
                 },
                 catch: (cause) => cause,

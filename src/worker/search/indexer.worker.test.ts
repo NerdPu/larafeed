@@ -124,6 +124,57 @@ describe('search indexer with Workerd D1', () => {
         expect(await matches('oldword')).toEqual([]);
     });
 
+    it('removes orphans a bounded window at a time', async () => {
+        await insertEntry(7_840_001, 'Alpine lakes', '<p>alpine</p>');
+        await insertEntry(7_840_002, 'Basalt columns', '<p>basalt</p>');
+        await insertEntry(7_840_003, 'Coral reefs', '<p>coral</p>');
+        expect(await run()).toMatchObject({ indexed: 3 });
+        expect(await matches('coral')).toEqual([7_840_003]);
+
+        await env.DB.prepare('DELETE FROM entries WHERE id = ?')
+            .bind(7_840_003)
+            .run();
+        const runWithWindow = (scanRows: number) =>
+            Effect.runPromise(
+                runSearchIndexer(d1, { orphanScanRows: scanRows }),
+            );
+        // The orphan has the largest rowid, so the first window (the two
+        // smallest rowids, left by earlier tests) cannot reach it.
+        expect(await runWithWindow(2)).toMatchObject({ orphansRemoved: 0 });
+        expect(await matches('coral')).toEqual([7_840_003]);
+        // Later windows advance through the table and reach the orphan.
+        let removed = 0;
+        let runs = 0;
+        while (removed === 0 && runs < 10) {
+            removed = (await runWithWindow(2)).orphansRemoved;
+            runs += 1;
+        }
+        expect(removed).toBe(1);
+        expect(await matches('coral')).toEqual([]);
+    });
+
+    it('wraps the orphan sweep watermark to the start at the end of the table', async () => {
+        await insertEntry(7_850_001, 'Desert dunes', '<p>dunes</p>');
+        await insertEntry(7_850_002, 'Tidal pools', '<p>tidal</p>');
+        expect(await run()).toMatchObject({ indexed: 2 });
+        await env.DB.prepare('DELETE FROM entries WHERE id = ?')
+            .bind(7_850_002)
+            .run();
+        await env.DB.prepare(
+            `INSERT INTO search_indexer_state (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+            .bind('orphan_rowid', 999_999_999)
+            .run();
+
+        // Past the end of the table: nothing is removed, but the watermark
+        // wraps so the next run starts from the beginning again.
+        expect(await run()).toMatchObject({ orphansRemoved: 0 });
+        expect(await matches('tidal')).toEqual([7_850_002]);
+        expect(await run()).toMatchObject({ orphansRemoved: 1 });
+        expect(await matches('tidal')).toEqual([]);
+    });
+
     it('handleSearchIndexCron honours the switch and the :00/:30 gate', async () => {
         await insertEntry(7_830_003, 'Gated article', '<p>gateword</p>');
         const atMidnight = Date.UTC(2026, 11, 4, 0, 0, 0);
